@@ -102,7 +102,11 @@ def test_browser_student_normalization_warnings_and_admin_merge_ui(tmp_path: Pat
             page.select_option("#group", str(group.id))
             page.fill("#group_password", "pw123")
             page.click("#unlock button[type='submit']")
-            page.wait_for_selector("#submit:not([hidden])")
+            page.wait_for_selector("#student_workspace_view:not([hidden])")
+            page.click(
+                f'.assignment-card[data-assignment-id="{assignment.id}"] a:has-text("Открыть занятие")'
+            )
+            page.wait_for_selector("#submit #student_id")
 
             # Live preview + warning on dirty/tail input -> modal confirmation before saving
             page.click("#toggle_new_student_btn")
@@ -182,14 +186,23 @@ def test_browser_student_normalization_warnings_and_admin_merge_ui(tmp_path: Pat
             )
             assert selected_text == "Иванов-Петров Анна-Мария"
 
-            # 2. Student assignment detail page: fuzzy typo shows popup, choosing match uses existing name
+            # 2. Student assignment detail page: fuzzy typo shows popup, choosing match selects existing student & submits
             page.goto(f"{base_url}/student/assignments/{assignment.id}")
-            page.wait_for_selector("#student_name")
-            page.fill("#student_name", "Колотович Олге")
-            page.set_input_files("#file", str(sample_zip))
-            page.click("#submit button[type='submit']")
+            page.wait_for_selector("#toggle_new_student_btn")
+            page.click("#toggle_new_student_btn")
+            page.wait_for_selector("#new_student_panel:not([hidden])")
+            page.fill("#new_student_input", "Колотович Олге")
+            page.click("#save_student_btn")
             page.wait_for_selector("#student_confirm_dialog[open]")
             page.click("#student_dialog_matches .modal-match-btn")
+            page.wait_for_selector("#student_confirm_dialog", state="hidden")
+            page.wait_for_selector("#new_student_panel", state="hidden")
+            selected_text = page.eval_on_selector(
+                "#student_id", "el => el.options[el.selectedIndex].text"
+            )
+            assert selected_text == "Колотович Олег"
+            page.set_input_files("#file", str(sample_zip))
+            page.click("#submit button[type='submit']")
             page.wait_for_selector("#overlay_success:not([hidden])")
             assert not page_errors, f"Unexpected JS errors: {page_errors}"
 

@@ -369,22 +369,28 @@ def create_app(config=None):
 
         return description, description_format, final_att_id, staged_att
 
-    def verify_student_session() -> tuple[UUID, int]:
+    def get_verified_student_session() -> tuple[UUID, int] | None:
         if session.get("student_session_schema") != 2:
-            abort(403)
+            return None
         session_group_id = session.get("student_group_id")
         session_version = session.get("student_access_version")
         if not session_group_id or session_version is None:
-            abort(403)
+            return None
         try:
             group_uuid = UUID(str(session_group_id))
             version = int(session_version)
         except (ValueError, TypeError):
-            abort(403)
+            return None
 
         if not access_store.permits(group_uuid, version):
-            abort(403)
+            return None
         return group_uuid, version
+
+    def verify_student_session() -> tuple[UUID, int]:
+        verified = get_verified_student_session()
+        if verified is None:
+            abort(403)
+        return verified
 
     @app.get("/favicon.ico")
     def favicon():
@@ -398,6 +404,7 @@ def create_app(config=None):
             limit=app.config.get("LIMIT_LABEL", "200 МБ"),
             max_bytes=app.config.get("MAX_CONTENT_LENGTH", 200 * 1024 * 1024),
             allowed_extensions=sorted(app.config["ALLOWED_UPLOAD_EXTENSIONS"]),
+            has_student_session=get_verified_student_session() is not None,
         )
 
     @app.post("/unlock")
@@ -443,6 +450,17 @@ def create_app(config=None):
             assignments=assignments_data,
             students=students_data,
         ), 200
+
+    @app.post("/student/logout")
+    def student_logout():
+        for key in (
+            "student_group_id",
+            "student_group",
+            "student_access_version",
+            "student_session_schema",
+        ):
+            session.pop(key, None)
+        return ("", 204)
 
     @app.get("/student/assignments")
     def student_assignments():
@@ -509,6 +527,8 @@ def create_app(config=None):
             else assignment.lesson_date
         )
 
+        students = submission_store.list_students(group_uuid, include_archived=False)
+
         return render_template(
             "student_assignment.html",
             assignment=assignment,
@@ -516,6 +536,7 @@ def create_app(config=None):
             subject=subject,
             topic=topic,
             group_name=group_item.name,
+            students=students,
             rendered_description=rendered_description,
             description_format=description_format,
             attachment=attachment,
@@ -540,6 +561,11 @@ def create_app(config=None):
 
         assignment = assignment_store.get(uid)
         if assignment is None or assignment.archived_at is not None or assignment.group_id != group_uuid:
+            abort(404)
+
+        topic = catalog_store.get_topic(assignment.topic_id)
+        subject = catalog_store.get_subject(assignment.subject_id) if topic else None
+        if subject is None or topic is None:
             abort(404)
 
         content = task_content_store.get("lesson", uid)
@@ -1030,12 +1056,13 @@ def create_app(config=None):
         except ValueError:
             selected_pair = 1
 
+        cancel_group_id = str(matched_group.id) if matched_group else (str(groups[0].id) if groups else "")
         return render_template(
             "admin_task_editor.html",
             mode="new_lesson",
             form_action=url_for("admin_create_assignment"),
             cancel_url=url_for(
-                "admin_assignments_page", group=selected_group, subject_id=selected_subject_id
+                "admin_assignments_page", group_id=cancel_group_id, subject_id=selected_subject_id
             ),
             page_title="Новое занятие с заданием",
             hero_eyebrow="Панель преподавателя",

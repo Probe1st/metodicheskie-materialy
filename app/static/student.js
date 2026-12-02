@@ -76,8 +76,18 @@ const overlayRetryButton = document.querySelector('#overlay_retry_button');
 
 let isSubmitting = false;
 let groupAssignments = [];
-let groupStudents = [];
+let groupStudents = studentSelect && studentSelect.tagName === 'SELECT'
+  ? Array.from(studentSelect.options)
+      .filter((opt) => opt.value)
+      .map((opt) => ({ id: opt.value, display_name: opt.textContent || '' }))
+  : [];
 let lastWarnedStudentId = null;
+
+function getExpiredSessionMessage() {
+  return unlockForm
+    ? 'Доступ группы истёк или был отозван. Подтвердите пароль снова.'
+    : 'Доступ группы истёк или был отозван. Вернитесь к списку занятий и подтвердите пароль снова.';
+}
 
 const titleMap = {
   loading: 'overlay_title',
@@ -123,11 +133,11 @@ function hideOverlay() {
 }
 
 function resetFilePreview() {
-  if (!file || !fileName || !clearFile || !dropzone) return;
+  if (!file) return;
   file.value = '';
-  fileName.textContent = 'Файл не выбран';
-  clearFile.hidden = true;
-  dropzone.classList.remove('is-dragging');
+  if (fileName) fileName.textContent = 'Файл не выбран';
+  if (clearFile) clearFile.hidden = true;
+  if (dropzone) dropzone.classList.remove('is-dragging');
 }
 
 function formatFileSize(bytes) {
@@ -138,7 +148,10 @@ function formatFileSize(bytes) {
 }
 
 function showSelectedFile(selectedFile) {
-  if (!fileName || !clearFile) return true;
+  if (!selectedFile) {
+    resetFilePreview();
+    return false;
+  }
   const maxBytes = window.submissionMaxBytes || (typeof window.submissionLimit === 'number' ? window.submissionLimit * 1024 * 1024 * 1024 : 0);
   if (maxBytes && selectedFile.size > maxBytes) {
     resetFilePreview();
@@ -149,8 +162,8 @@ function showSelectedFile(selectedFile) {
     setStatus(submitStatus, 'error', `Файл превышает допустимый размер ${limitLabel}. Выберите файл меньшего размера.`);
     return false;
   }
-  fileName.textContent = `${selectedFile.name} · ${formatFileSize(selectedFile.size)}`;
-  clearFile.hidden = false;
+  if (fileName) fileName.textContent = `${selectedFile.name} · ${formatFileSize(selectedFile.size)}`;
+  if (clearFile) clearFile.hidden = false;
   setStatus(submitStatus, '', '');
   return true;
 }
@@ -211,18 +224,47 @@ function resetAccess() {
   if (!unlockForm) return;
   groupAssignments = [];
   groupStudents = [];
+  lastWarnedStudentId = null;
   if (selectedGroup) selectedGroup.value = '';
   if (groupDisplay) groupDisplay.textContent = '';
-  if (accessSummary) accessSummary.hidden = true;
-  if (submitForm) submitForm.hidden = true;
+
+  const csrfToken = getCsrfToken();
+  fetch('/student/logout', {
+    method: 'POST',
+    keepalive: true,
+    headers: csrfToken ? { 'X-CSRFToken': csrfToken } : {},
+  }).catch(() => {});
+
+  const unlockView = document.querySelector('#student_unlock_view');
+  const workspaceView = document.querySelector('#student_workspace_view');
+  if (workspaceView) {
+    workspaceView.hidden = true;
+    workspaceView.dataset.hasSession = '0';
+  }
+  if (unlockView) unlockView.hidden = false;
+  if (!workspaceView) {
+    if (accessSummary) accessSummary.hidden = true;
+    if (submitForm) submitForm.hidden = true;
+  }
+
+  setWarningBox(studentSelectionWarning, []);
+  setStatus(studentSelectionNotice, '', '');
+  if (newStudentPanel) {
+    newStudentPanel.hidden = true;
+    if (newStudentInput) newStudentInput.value = '';
+    if (typeof clearNewStudentFeedback === 'function') clearNewStudentFeedback();
+  }
+
   unlockForm.hidden = false;
   const pwInput = unlockForm.querySelector('[name="password"]');
   if (pwInput) {
     pwInput.value = '';
     pwInput.focus();
   }
-  showActiveStep(0);
   setBusy(unlockForm, false, 'Подтвердить доступ');
+  if (stepperSteps.length > 0) {
+    showActiveStep(0);
+  }
 }
 
 function updateAssignments() {
@@ -258,7 +300,7 @@ function updateAssignments() {
 }
 
 function updateStudentsList() {
-  if (studentSelect) {
+  if (studentSelect && studentSelect.tagName === 'SELECT') {
     const currentValue = studentSelect.value;
     studentSelect.replaceChildren();
     const defaultOption = document.createElement('option');
@@ -674,8 +716,8 @@ async function submitNewStudent(name, { confirmDuplicate = false, confirmSimilar
 
     if (!res.ok) {
       if (res.status === 403) {
-        resetAccess();
-        throw new Error('Доступ группы истёк или был отозван. Подтвердите пароль снова.');
+        if (unlockForm) resetAccess();
+        throw new Error(getExpiredSessionMessage());
       }
       const err = await res.json().catch(() => ({}));
       if (Array.isArray(err.warnings) && err.warnings.length > 0) {
@@ -785,8 +827,8 @@ async function handleSaveNewStudent() {
     await submitNewStudent(name, { confirmDuplicate: false, confirmSimilar: false });
   } catch (err) {
     if (err && err.message === 'HTTP 403') {
-      resetAccess();
-      setStatus(newStudentStatus, 'error', 'Доступ группы истёк или был отозван. Подтвердите пароль снова.');
+      if (unlockForm) resetAccess();
+      setStatus(newStudentStatus, 'error', getExpiredSessionMessage());
       return;
     }
     setStatus(newStudentStatus, 'error', (err && err.message) || 'Не удалось проверить имя студента.');
@@ -881,7 +923,7 @@ if (file) {
 if (clearFile && file) {
   clearFile.addEventListener('click', () => {
     resetFilePreview();
-    file.focus();
+    if (file) file.focus();
   });
 }
 
@@ -943,16 +985,27 @@ if (unlockForm) {
       groupAssignments = data.assignments || [];
       groupStudents = data.students || [];
 
-      if (selectedGroup) selectedGroup.value = data.group_id;
-      if (groupDisplay) groupDisplay.textContent = data.group_name || formData.get('group_id');
-      unlockForm.hidden = true;
-      if (accessSummary) accessSummary.hidden = false;
-      if (submitForm) submitForm.hidden = false;
-      showActiveStep(1);
+      if (selectedGroup) selectedGroup.value = data.group_id || '';
+      if (groupDisplay) groupDisplay.textContent = data.group_name || data.group || '';
       setStatus(unlockStatus, '', '');
-      updateAssignments();
-      updateStudentsList();
-      if (assignmentSelect && assignmentSelect.tagName === 'SELECT') assignmentSelect.focus();
+
+      const unlockView = document.querySelector('#student_unlock_view');
+      const workspaceView = document.querySelector('#student_workspace_view');
+
+      if (workspaceView && typeof window.updateStudentLessons === 'function') {
+        workspaceView.dataset.hasSession = '1';
+        if (unlockView) unlockView.hidden = true;
+        if (accessSummary) accessSummary.hidden = false;
+        window.updateStudentLessons(groupAssignments);
+      } else {
+        unlockForm.hidden = true;
+        if (accessSummary) accessSummary.hidden = false;
+        if (submitForm) submitForm.hidden = false;
+        if (stepperSteps.length > 0) showActiveStep(1);
+        updateAssignments();
+        updateStudentsList();
+        if (assignmentSelect && assignmentSelect.focus) assignmentSelect.focus();
+      }
     } catch (err) {
       const msg = (err && err.message && err.message !== 'denied')
         ? err.message
@@ -969,7 +1022,7 @@ if (submitForm) {
     event.preventDefault();
     if (isSubmitting) return;
 
-    const selectedFile = file && file.files ? file.files[0] : null;
+    const selectedFile = file?.files?.[0];
     if (!selectedFile) {
       setStatus(submitStatus, 'error', 'Прикрепите файл с выполненной работой.');
       if (file) file.focus();
@@ -977,7 +1030,7 @@ if (submitForm) {
     }
     if (!showSelectedFile(selectedFile)) return;
 
-    if (assignmentSelect && !assignmentSelect.value) {
+    if (assignmentSelect && assignmentSelect.tagName === 'SELECT' && !assignmentSelect.value) {
       setStatus(submitStatus, 'error', 'Выберите тему занятия.');
       assignmentSelect.focus();
       return;
@@ -1034,7 +1087,8 @@ if (submitForm) {
         }
       } catch (err) {
         if (err && err.message === 'HTTP 403') {
-          setStatus(submitStatus, 'error', 'Доступ группы истёк или был отозван.');
+          if (unlockForm) resetAccess();
+          setStatus(submitStatus, 'error', getExpiredSessionMessage());
           return;
         }
       }
@@ -1069,8 +1123,11 @@ if (submitForm) {
         if (response.status === 413) {
           throw new Error('Размер файла превышает допустимый лимит сервера.');
         } else if (response.status === 403) {
-          resetAccess();
-          throw new Error('Приём работ для данной группы закрыт или дедлайн истёк.');
+          if (unlockForm) {
+            resetAccess();
+            throw new Error('Приём работ для данной группы закрыт или дедлайн истёк.');
+          }
+          throw new Error(getExpiredSessionMessage());
         } else if (response.status === 400) {
           const errData = await response.json().catch(() => ({}));
           if (errData.error === 'csrf_error') {
@@ -1078,8 +1135,8 @@ if (submitForm) {
           } else if (errData.error === 'file_type_not_allowed') {
             throw new Error(errData.message || 'Недопустимый формат файла.');
           }
-          if (Array.isArray(errData.warnings) && studentNameWarning) {
-            setWarningBox(studentNameWarning, errData.warnings);
+          if (Array.isArray(errData.warnings) && (studentNameWarning || studentSelectionWarning)) {
+            setWarningBox(studentNameWarning || studentSelectionWarning, errData.warnings);
           }
           throw new Error(errData.message || errData.error || 'Неверные параметры отправки или неподдерживаемый файл.');
         } else if (response.status === 500) {
@@ -1120,7 +1177,9 @@ if (overlayResetButton) {
     hideOverlay();
     resetFilePreview();
     setStatus(submitStatus, '', '');
-    updateAssignments();
+    if (discipline && assignmentSelect && assignmentSelect.tagName === 'SELECT') {
+      updateAssignments();
+    }
     setBusy(submitForm, false, 'Отправить работу');
   });
 }
